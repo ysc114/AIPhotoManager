@@ -145,3 +145,33 @@
 - RTX 5060 上 80 张图、16 条人工标注查询的指标为 Recall@5 / nDCG@5。OpenCLIP 原句 0.1064 / 0.0580，扩展 0.2547 / 0.2395。SigLIP 2 Base 原句 0.5728 / 0.5352，扩展 0.2707 / 0.2954。EmbeddingGemma 2 原句 0.6936 / 0.7634，扩展 0.5689 / 0.4583。PyTorch 峰值显存分别约 1657、1449、1156 MiB。GPU 对照使用独立 Python 3.12 环境，EmbeddingGemma 2 使用 BF16。生产默认模型沿用 OpenCLIP。
 - 最后一轮在主程序 Python 3.10 环境运行视觉搜索、评测 CLI、智能搜索、索引 UI 及全局搜索回归，76 项通过，包含真实 OpenCLIP CPU 推理。
 - 追加导航、主窗口与视频内容回归 30 项通过，两批共 106 项。追加测试前后生产身份库 SHA-256 一致。底部导航仍有现存的 `QMouseEvent.pos()` 弃用警告。
+
+## 十三、2026-12-03 推送失败抢修（GitHub 100MB 限制 + 网盘二次损坏）
+
+**现象**：Codex 点「Push changes」报 `Failed to push changes`（命令 `git -c safe.bareRepository=explicit -c core.hooksPath=NUL -c core.fsmonitor= push --porcelain origin`）。
+
+**两个真实原因（实测）**
+
+| # | 原因 | 证据 |
+|---|---|---|
+| 1 | 最新提交 `30bfd45` 把 **7.8 GB 构建产物**提交进去：`release/` 下 `.7z.001/.002`（各 1.99 GB）、`.7z.003`（1.49 GB）、`.zip`（1.18 GB）、`initial-build-unverified.zip`（1.19 GB），外加整个 PySide6 运行时 DLL 目录。GitHub **单文件 100 MB** 上限 → 服务端必然拒绝 | `git ls-tree -r -l HEAD` 显示 1,992,294,400 字节的 blob |
+| 2 | 网盘再次破坏 `.git`：91 个 `*.baiduyun.uploading.cfg`、坏 ref `refs/heads/main.baiduyun.uploading.cfg`（435 B 二进制，`git fsck` 直接 `fatal: bad object`）、一个只剩 `.idx` 缺 `.pack` 的孤立包 | 2026-10-07 已发生过 578 个同类文件，这是复发 |
+
+**处置（已执行）**
+
+1. 删除坏 ref + `FETCH_HEAD.baiduyun.uploading.cfg` + 91 个对象垃圾（`*.baiduyun.uploading.cfg`），`git fsck` 恢复 exit=0。
+2. `git reset --soft c8f56ce` 保留工作区，`.gitignore` 追加 `release/`、`*.7z`、`*.7z.*`，`git rm -r --cached release` 后重新提交：**48 文件 / 4,328 增 / 152 删**，最大文件 `identity_db.sqlite` 5.41 MB。
+3. push 成功：`c8f56ce..9fa3664`（新 HEAD = `9fa3664 Add memories, smart photo and video search, and offline evaluation`）。
+4. 本地清理：`git reflog expire --expire=now --all` + `git prune --expire=now`，`.git` **10.8 GB → 0.571 GB**，C 盘释放约 10.6 GB。
+
+**现状**
+
+- 远端 `main` = `9fa3664`，与本地一致；`git fsck` exit=0；跟踪文件 353 个。
+- `release/` 的 **22.6 GB** 构建产物仍完整保留在本地工作区，只是不再被 Git 跟踪。
+
+**教训（下次别再踩）**
+
+1. `release/`、`dist/`、`build/` 一律不进库；要发版走 **GitHub Releases**（单文件上限 2 GB，1.99 GB 分卷刚好合规），不要塞进提交。
+2. **仓库必须移出百度网盘同步目录**（`Desktop\同步\`）。这是同一故障第二次发生；要么移动仓库到非同步盘（如 `C:\Users\33466\Projects\AIPhotoManager`），要么在网盘客户端把 `.git` 加入排除。
+3. 网络不是这次的原因：**HTTPS 到 github.com 会 20 秒超时**（本机限制），但 **SSH 走 `ssh.github.com:443` 是通的**，remote 保持 `git@github.com:...` 即可。
+4. 隐私项仍未处理（见第三节）：`photos/`（190 张私人照片）与 `identity_db.sqlite` 仍在历史中，仓库若为公开状态需另行评估。
