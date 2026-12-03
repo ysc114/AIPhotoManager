@@ -29,7 +29,7 @@ from PySide6.QtGui import QPainterPath, QPen
 # 支持的图标键
 ICON_KEYS = (
     "overview", "ai_pick", "photo", "fursuit", "person",
-    "character", "favorites", "pending", "settings", "duplicates",
+    "character", "favorites", "pending", "settings", "duplicates", "moments",
     "search", "close",
 )
 
@@ -200,6 +200,23 @@ def _path_duplicates():
     return [back, front]
 
 
+def _path_moments():
+    """时刻：一本打开的回忆册，中间留出书脊。"""
+    left = QPainterPath()
+    left.moveTo(0.08, 0.20)
+    left.quadTo(0.30, 0.12, 0.48, 0.28)
+    left.lineTo(0.48, 0.88)
+    left.quadTo(0.30, 0.72, 0.08, 0.82)
+    left.closeSubpath()
+    right = QPainterPath()
+    right.moveTo(0.52, 0.28)
+    right.quadTo(0.70, 0.12, 0.92, 0.20)
+    right.lineTo(0.92, 0.82)
+    right.quadTo(0.70, 0.72, 0.52, 0.88)
+    right.closeSubpath()
+    return [left, right]
+
+
 def _path_search():
     """搜索：圆 + 手柄（供搜索框使用）。"""
     return [_circle(0.40, 0.40, 0.30), _stroke_line_handle()]
@@ -234,6 +251,7 @@ _PATH_BUILDERS = {
     "pending": _path_pending,
     "settings": _path_settings,
     "duplicates": _path_duplicates,
+    "moments": _path_moments,
     "search": _path_search,
     "close": _path_close,
 }

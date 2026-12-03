@@ -40,7 +40,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from core.photo_quality.technical import technical_metrics
 
@@ -85,6 +85,12 @@ def _dhash(img, bits=8):
             if diffs[y, x]:
                 value |= (1 << (int(y) * bits + int(x)))
     return value
+
+
+def photo_dhash(path):
+    """Read the existing 64-bit fingerprint without running technical scoring."""
+    with Image.open(path) as image:
+        return _dhash(ImageOps.exif_transpose(image))
 
 
 def _gray_vec(img, dim=32):

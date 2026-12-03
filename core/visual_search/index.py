@@ -1,5 +1,5 @@
 # core/visual_search/index.py
-"""
+r"""
 FAISS 视觉索引 + metadata —— 独立于 identity_db.sqlite（不碰角色数据）。
 
 磁盘布局（项目 cache/visual_search/，已被 .gitignore 的 cache/ 覆盖）：
@@ -21,15 +21,20 @@ FAISS 视觉索引 + metadata —— 独立于 identity_db.sqlite（不碰角色
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import threading
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
 
+from core.duplicates import cached_md5
 from core.visual_search.query import expand_queries
 
-_DEFAULT_DIR = str(Path(__file__).resolve().parents[2] / "cache" / "visual_search")
+_ROOT = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+         else Path(__file__).resolve().parents[2])
+_DEFAULT_DIR = str(_ROOT / "cache" / "visual_search")
 
 _PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
@@ -41,19 +46,30 @@ class VisualSearchModelMismatch(RuntimeError):
     """索引模型与当前编码器模型不一致（禁止混用 embedding）。"""
 
 
-def _md5(path, chunk=1 << 20):
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(chunk), b""):
-            h.update(block)
-    return h.hexdigest()
+class VisualSearchCancelled(Exception):
+    """Cooperative cancellation between files or FAISS batches."""
+
+
+def check_cancelled(cancelled):
+    if cancelled and cancelled():
+        raise VisualSearchCancelled()
+
+
+def _unit_vector(vector, dim):
+    vector = np.asarray(vector, dtype=np.float32).reshape(-1)
+    if vector.size != dim or not np.isfinite(vector).all():
+        raise ValueError("无效的视觉向量或向量维度不匹配")
+    length = np.linalg.norm(vector)
+    if not np.isfinite(length) or length <= 0:
+        raise ValueError("视觉向量长度无效")
+    return np.ascontiguousarray(vector / length)
 
 
 def _norm(p):
     return str(Path(p).resolve()).replace("\\", "/")
 
 
-def _read_faiss_index(path, faiss_module):
+def _read_faiss_index(path, faiss_module, expected_digest=None):
     """读取 FAISS 索引文件，返回 (index, 是否旧格式)。
 
     新格式 = faiss.serialize_index() 字节（Python 文件 I/O，中文路径安全）。
@@ -62,6 +78,8 @@ def _read_faiss_index(path, faiss_module):
     """
     with open(path, "rb") as fh:
         blob = fh.read()
+    if expected_digest and hashlib.sha256(blob).hexdigest() != expected_digest:
+        raise ValueError("FAISS 向量与元数据不属于同一次保存")
     try:
         idx = faiss_module.deserialize_index(np.frombuffer(blob, dtype=np.uint8))
         if idx is not None and int(getattr(idx, "d", 0)) > 0:
@@ -86,11 +104,15 @@ class VisualSearchIndex:
 
     def __init__(self, cache_dir=None):
         self.dir = Path(cache_dir) if cache_dir else Path(_DEFAULT_DIR)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._update_lock = threading.RLock()
         self._index = None          # faiss IndexFlatIP
         self._model = None          # 已记录模型信息
         self._entries = []          # [{id, path, md5, size, mtime_ns}]
         self._md5_set = set()
+        self._aliases = {}          # exact copies: path -> file record, no extra vector
+        self._reference_cache = OrderedDict()
+        self._dirty = False
         self._loaded = False
         self._load_error = None
         self._load()
@@ -111,7 +133,11 @@ class VisualSearchIndex:
     # --------------------------------------------------------
     def _load(self):
         self._cleanup_temp_files()
-        if not os.path.isfile(self.index_path) or not os.path.isfile(self.metadata_path):
+        has_index = os.path.isfile(self.index_path)
+        has_metadata = os.path.isfile(self.metadata_path)
+        if not (has_index and has_metadata):
+            if has_index or has_metadata:
+                self._load_error = "视觉索引文件不完整"
             self._loaded = True
             return
         try:
@@ -120,10 +146,27 @@ class VisualSearchIndex:
             raise RuntimeError("缺少 faiss：pip install faiss-cpu") from e
         with self._lock:
             try:
-                index, legacy = _read_faiss_index(self.index_path, faiss)
                 with open(self.metadata_path, "r", encoding="utf-8") as fh:
                     meta = json.load(fh)
-            except (OSError, ValueError, RuntimeError) as e:
+                if not isinstance(meta, dict):
+                    raise ValueError("视觉索引元数据格式错误")
+                index, legacy = _read_faiss_index(
+                    self.index_path, faiss, meta.get("index_sha256"))
+                entries = meta["entries"]
+                model = meta["model"]
+                if (not isinstance(entries, list) or len(entries) != index.ntotal
+                        or not isinstance(model, dict)
+                        or model.get("embedding_dimension") != index.d
+                        or index.metric_type != faiss.METRIC_INNER_PRODUCT
+                        or not all(isinstance(e, dict) and e.get("path") and e.get("md5")
+                                   and e.get("id") == i for i, e in enumerate(entries))):
+                    raise ValueError("视觉索引条目、维度或度量不匹配")
+                aliases = meta.get("aliases", {})
+                if not isinstance(aliases, dict) or not all(
+                        isinstance(e, dict) and e.get("path") == p and e.get("md5")
+                        for p, e in aliases.items()):
+                    raise ValueError("视觉索引副本记录格式错误")
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as e:
                 print(f"[visual_search] 索引加载失败，视为空索引: {e}")
                 self._load_error = str(e)
                 self._index = None
@@ -133,9 +176,10 @@ class VisualSearchIndex:
                 self._loaded = True
                 return
             self._index = index
-            self._model = meta.get("model") or None
-            self._entries = meta.get("entries") or []
+            self._model = model
+            self._entries = entries
             self._md5_set = {e.get("md5") for e in self._entries if e.get("md5")}
+            self._aliases = {p: e for p, e in aliases.items() if e["md5"] in self._md5_set}
             self._loaded = True
             if legacy:
                 # 旧格式索引：立刻按新格式重写（失败不影响本次加载）
@@ -171,6 +215,8 @@ class VisualSearchIndex:
             "version": 1,
             "model": self._model,
             "entries": self._entries,
+            "aliases": self._aliases,
+            "index_sha256": hashlib.sha256(blob).hexdigest(),
         }
         fd, tmp2 = tempfile.mkstemp(
             prefix=".meta_tmp_", suffix=".json", dir=str(self.dir))
@@ -184,6 +230,8 @@ class VisualSearchIndex:
                     os.remove(tmp2)
                 except OSError:
                     pass
+        self._dirty = False
+        self._load_error = None
 
     def _cleanup_temp_files(self):
         """清理历史上「写盘中途退出」遗留的临时文件。"""
@@ -204,12 +252,21 @@ class VisualSearchIndex:
         """当前编码器模型必须与索引已记录模型一致，否则拒绝混用。"""
         if self._model is None:
             return
-        for key in ("model_name", "pretrained", "embedding_dimension"):
+        for key in ("model_name", "pretrained", "embedding_dimension", "model_version"):
+            if key == "model_version" and (
+                    self._model.get(key) in (None, "", "unknown")
+                    or model_info.get(key) in (None, "", "unknown")):
+                continue
             if self._model.get(key) != model_info.get(key):
                 raise VisualSearchModelMismatch(
                     f"索引模型({self._model.get(key)})与当前模型"
-                    f"({model_info.get(key)})不一致，请重建索引"
-                    f"(删除 {self.dir} 后重新构建)")
+                    f"({model_info.get(key)})不一致，请在设置中重建视觉索引。")
+
+    def _check_encoder_names(self, encoder):
+        if self._model:
+            self.check_model(dict(
+                self._model, model_name=encoder.model_name, pretrained=encoder.pretrained,
+                model_version=getattr(encoder, "version", None)))
 
     # --------------------------------------------------------
     # 加入照片（增量 + MD5 去重）
@@ -224,121 +281,181 @@ class VisualSearchIndex:
 
         返回被清理的条目数。
         """
-        with self._lock:
-            if not self._entries:
-                return 0
-            alive, dead_ids = [], []
-            for i, e in enumerate(self._entries):
-                if os.path.exists(e.get("path", "") or ""):
-                    alive.append(e)
-                else:
-                    dead_ids.append(i)
-            if not dead_ids:
-                return 0
-            if self._index is not None:
-                import faiss
-                try:
-                    self._index.remove_ids(faiss.IDSelectorBatch(
-                        np.asarray(dead_ids, dtype=np.int64)))
-                except Exception as e:
-                    # 删不成就不动状态（避免 entries 与 向量位置脱节）。
-                    print(f"[visual_search] 清理失效条目失败：{e}")
-                    return 0
-            self._entries = alive
-            self._md5_set = {e.get("md5") for e in alive if e.get("md5")}
-            for i, e in enumerate(self._entries):   # id 与向量位置保持一致
-                e["id"] = i
-            self._save()
-            return len(dead_ids)
+        with self._update_lock, self._lock:
+            return self._remove_paths({
+                e["path"] for e in (*self._entries, *self._aliases.values())
+                if not self._is_alive(e)
+            })
 
-    def add_images(self, image_paths, encoder, progress_cb=None):
+    def _remove_paths(self, paths):
+        """Caller owns both locks. Promote an unchanged duplicate when possible."""
+        if not paths:
+            return 0
+        aliases = {p: e for p, e in self._aliases.items() if p not in paths}
+        by_hash = {}
+        for path, entry in sorted(aliases.items()):
+            if self._matches_disk(entry):
+                by_hash.setdefault(entry["md5"], path)
+        entries, removed_ids = [], []
+        removed = len(self._aliases) - len(aliases)
+        for i, entry in enumerate(self._entries):
+            if entry["path"] in paths:
+                removed += 1
+                replacement = by_hash.get(entry["md5"])
+                if replacement is None:
+                    removed_ids.append(i)
+                    continue
+                entry = aliases.pop(replacement)
+            entries.append(dict(entry, id=len(entries)))
+        if removed_ids:
+            count = self._index.remove_ids(np.asarray(removed_ids, dtype=np.int64))
+            if count != len(removed_ids):
+                raise RuntimeError("视觉索引未能移除所有已失效向量")
+        if removed:
+            self._entries = entries
+            self._md5_set = {e["md5"] for e in entries}
+            self._aliases = {p: e for p, e in aliases.items()
+                             if e["md5"] in self._md5_set}
+            self._dirty = True
+            self._save()
+        return removed
+
+    @staticmethod
+    def _matches_disk(entry):
+        try:
+            stat = os.stat(entry["path"])
+            return (stat.st_size, stat.st_mtime_ns) == (entry["size"], entry["mtime_ns"])
+        except OSError:
+            return False
+
+    def add_images(self, image_paths, encoder, progress_cb=None, cancelled=None):
         """批量加入：只编码新照片；已索引 / MD5 重复的直接复用。
 
         返回 {"new": int, "skipped_existing": int, "skipped_md5": int,
               "failed": int, "total": int}
         """
-        model_info = encoder.model_info()
-        self.check_model(model_info)
-        if self._model is None:
-            self._model = model_info
-        dim = model_info["embedding_dimension"]
-        # 先清理已删除照片的条目：避免死路径被搜到、状态行数字漂，
-        # 也避免它们的 md5 把重新导入的同内容照片挡在索引外。
+        while not self._update_lock.acquire(timeout=0.1):
+            check_cancelled(cancelled)
         try:
-            self.prune_missing()
-        except Exception as e:
-            print(f"[visual_search] 清理失效条目失败（忽略）：{e}")
+            return self._add_images(list(image_paths), encoder, progress_cb, cancelled)
+        finally:
+            self._update_lock.release()
 
-        # 1) 过滤：已索引（md5+size+mtime 相同）/ MD5 重复（内容完全一致）
-        to_encode = []
-        skipped_existing = 0
-        skipped_md5 = 0
-        seen_md5_batch = set(self._md5_set)
+    def _add_images(self, image_paths, encoder, progress_cb, cancelled):
+        check_cancelled(cancelled)
+        if self._model:
+            if hasattr(encoder, "model_name"):
+                self._check_encoder_names(encoder)
+            else:
+                self.check_model(encoder.model_info())
+        known = self._aliases | {e["path"]: e for e in self._entries}
+        dead = set()
+        refreshed = {}
+        for path, entry in known.items():
+            check_cancelled(cancelled)
+            if not self._is_alive(entry):
+                dead.add(path)
+        pending = {}
+        skipped_existing = failed = 0
+        seen_paths = set()
         for p in image_paths:
-            np_ = _norm(p)
-            try:
-                st = os.stat(np_)
-                md5 = _md5(np_)
-            except OSError:
+            check_cancelled(cancelled)
+            path = _norm(p)
+            if path in seen_paths:
                 continue
-            existing = next(
-                (e for e in self._entries
-                 if e["path"] == np_ and e.get("md5") == md5
-                 and e.get("size") == st.st_size
-                 and e.get("mtime_ns") == st.st_mtime_ns),
-                None,
-            )
-            if existing is not None:
+            seen_paths.add(path)
+            try:
+                st = os.stat(path)
+                old = known.get(path)
+                if old and (old.get("size"), old.get("mtime_ns")) == (st.st_size, st.st_mtime_ns):
+                    if path in self._aliases:
+                        pending.setdefault(old["md5"], []).append(old)
+                    else:
+                        skipped_existing += 1
+                    continue
+                md5 = cached_md5(path)
+            except OSError:
+                failed += 1
+                if path in known:
+                    dead.add(path)
+                continue
+            entry = {"path": path, "md5": md5, "size": st.st_size,
+                     "mtime_ns": st.st_mtime_ns}
+            if old and old["md5"] == md5 and path not in self._aliases:
+                refreshed[path] = entry
                 skipped_existing += 1
                 continue
-            if md5 in seen_md5_batch:
-                # 内容完全重复：不重复计算 embedding（无论是否已入索引）
-                skipped_md5 += 1
-                continue
-            seen_md5_batch.add(md5)
-            to_encode.append((np_, md5, st.st_size, st.st_mtime_ns))
+            if old and old["md5"] != md5:
+                dead.add(path)
+            pending.setdefault(md5, []).append(entry)
 
-        # 2)+3) 分批编码 + 分批落盘（IndexFlatIP：余弦 = 内积）
-        # 每 SAVE_CHUNK 张保存一次：中途退出时已落盘部分不复算，可续建
+        with self._lock:
+            for entry in self._entries:
+                if entry["path"] in refreshed:
+                    entry.update(refreshed[entry["path"]])
+                    self._dirty = True
+            self._remove_paths(dead)
+            canonical_paths = {e["path"] for e in self._entries}
+            to_encode = {}
+            skipped_md5 = 0
+            for md5, group in pending.items():
+                if md5 in self._md5_set:
+                    for entry in group:
+                        path = entry["path"]
+                        if path not in canonical_paths:
+                            skipped_md5 += 1
+                            if self._aliases.get(path) != entry:
+                                self._aliases[path] = entry
+                                self._dirty = True
+                else:
+                    to_encode[md5] = group
+                    skipped_md5 += len(group) - 1
+            if self._dirty:
+                self._save()
+
+        todo = list(to_encode.values())
+        model_info = encoder.model_info() if todo else None
+        if model_info:
+            self.check_model(model_info)
         new_count = 0
-        failed = 0
         done = 0
-        total_encode = len(to_encode)
+        total_encode = len(todo)
         for start in range(0, total_encode, SAVE_CHUNK):
-            chunk = to_encode[start:start + SAVE_CHUNK]
+            check_cancelled(cancelled)
+            chunk = todo[start:start + SAVE_CHUNK]
+            dim = model_info["embedding_dimension"]
 
             def _progress(cur, _total, _base=done):
+                check_cancelled(cancelled)
                 if progress_cb:
                     progress_cb(min(_base + cur, total_encode), total_encode)
 
             encoded = encoder.encode_batch(
-                [t[0] for t in chunk], progress_cb=_progress)
+                [group[0]["path"] for group in chunk], progress_cb=_progress)
             done += len(chunk)
             vectors = []
-            for (path, md5, size, mtime_ns), vec in zip(chunk, encoded):
-                if vec is None or vec.shape[0] != dim:
+            for group, vec in zip(chunk, encoded, strict=True):
+                try:
+                    if vec is None or not self._matches_disk(group[0]):
+                        raise ValueError("照片无法编码或编码期间已发生变化")
+                    vectors.append((group, _unit_vector(vec, dim)))
+                except (TypeError, ValueError):
                     failed += 1
-                    continue
-                vectors.append((path, md5, size, mtime_ns,
-                                vec.astype(np.float32)))
             if not vectors:
                 continue
             with self._lock:
                 import faiss
                 if self._index is None:
                     self._index = faiss.IndexFlatIP(dim)
-                base = self._index.ntotal
-                for (path, md5, size, mtime_ns, vec) in vectors:
-                    self._index.add(vec.reshape(1, -1))
-                    self._entries.append({
-                        "id": base + len(self._entries),
-                        "path": path, "md5": md5,
-                        "size": size, "mtime_ns": mtime_ns,
-                    })
-                    self._md5_set.add(md5)
-                # id 与向量位置一一对应（重建自增 id，保证顺序一致）
-                for i, e in enumerate(self._entries):
-                    e["id"] = i
+                    self._model = model_info
+                self._index.add(np.stack([vec for _, vec in vectors]))
+                for group, _ in vectors:
+                    primary = group[0]
+                    self._entries.append(dict(primary, id=len(self._entries)))
+                    self._md5_set.add(primary["md5"])
+                    self._aliases.update((e["path"], e) for e in group[1:]
+                                         if self._matches_disk(e))
+                self._dirty = True
                 self._save()
             new_count += len(vectors)
         return {
@@ -361,19 +478,46 @@ class VisualSearchIndex:
     def model_info(self):
         return self._model
 
+    def photo_snapshot(self, include_vectors=False):
+        """Return one row per path. Copies share the primary photo's vector ID."""
+        with self._lock:
+            entries = [dict(e) for e in self._entries]
+            ids = {e["md5"]: e["id"] for e in entries}
+            entries.extend(dict(e, id=ids[e["md5"]]) for e in self._aliases.values())
+            vectors = (self._index.reconstruct_n(0, self._index.ntotal)
+                       if include_vectors and self._index is not None and self._index.ntotal
+                       else None)
+        return entries, vectors
+
+    def vectors_for_paths(self, paths):
+        """Read only selected paths' vectors. Identical files share an index row."""
+        wanted = set(paths)
+        with self._lock:
+            ids = {entry["md5"]: entry["id"] for entry in self._entries}
+            rows = [dict(entry) for entry in self._entries if entry["path"] in wanted]
+            rows.extend(dict(entry, id=ids[entry["md5"]]) for entry in self._aliases.values()
+                        if entry["path"] in wanted)
+            if not rows:
+                return rows, None
+            positions = np.asarray([row["id"] for row in rows], dtype=np.int64)
+            unique, inverse = np.unique(positions, return_inverse=True)
+            return rows, self._index.reconstruct_batch(unique)[inverse]
+
     def search(self, query_vector, top_k=20):
         """按归一化向量搜索：返回 [(entry, similarity)] 降序。"""
         with self._lock:
             if self._index is None or self._index.ntotal == 0:
                 return []
-            q = np.asarray(query_vector, dtype=np.float32).reshape(1, -1)
+            q = _unit_vector(query_vector, self._index.d).reshape(1, -1)
             k = min(int(top_k), int(self._index.ntotal))
+            if k <= 0:
+                return []
             D, I = self._index.search(q, k)
             out = []
             for j in range(k):
                 idx = int(I[0][j])
                 if 0 <= idx < len(self._entries):
-                    out.append((self._entries[idx], float(D[0][j])))
+                    out.append((dict(self._entries[idx]), float(D[0][j])))
             return out
 
     @staticmethod
@@ -384,13 +528,56 @@ class VisualSearchIndex:
         except (OSError, TypeError, ValueError):
             return False
 
+    def image_vector(self, image_path, encoder, cancelled=None):
+        """Reuse the persisted vector for indexed content or cache 16 external queries."""
+        check_cancelled(cancelled)
+        path = _norm(image_path)
+        md5 = cached_md5(path)
+        if hasattr(encoder, "model_name"):
+            self._check_encoder_names(encoder)
+            signature = (encoder.model_name, encoder.pretrained, encoder.version)
+        else:
+            model = encoder.model_info()
+            self.check_model(model)
+            signature = tuple(model.get(k) for k in (
+                "model_name", "pretrained", "embedding_dimension", "model_version"))
+        key = (signature, md5)
+        with self._lock:
+            for entry in self._entries:
+                if entry["md5"] == md5:
+                    return self._index.reconstruct(entry["id"])
+            if key in self._reference_cache:
+                self._reference_cache.move_to_end(key)
+                return self._reference_cache[key].copy()
+        model_info = encoder.model_info()
+        self.check_model(model_info)
+        check_cancelled(cancelled)
+        vector = _unit_vector(encoder.encode(path), model_info["embedding_dimension"])
+        with self._lock:
+            self._reference_cache[key] = vector
+            self._reference_cache.move_to_end(key)
+            while len(self._reference_cache) > 16:
+                self._reference_cache.popitem(last=False)
+        return vector.copy()
+
+    def ranked_photos(self, vector):
+        """Take one consistent ranked snapshot, including exact-copy paths."""
+        with self._lock:
+            ranked = self.search(vector, self.count())
+            scores = {e["md5"]: score for e, score in ranked}
+            aliases = [(dict(e), scores[e["md5"]]) for e in self._aliases.values()
+                       if e["md5"] in scores]
+        return ranked + aliases
+
     def search_by_image(self, image_path, encoder, top_k=20):
         """以图搜图：编码查询图 → 索引检索（排除自身路径与已删除文件）。"""
-        vec = encoder.encode(image_path)
+        if not self.count() or top_k <= 0:
+            return []
+        vec = self.image_vector(image_path, encoder)
         qpath = _norm(image_path)
         results = []
         for entry, sim in self.search(vec, top_k=top_k + 1):
-            if entry["path"] == qpath or not self._is_alive(entry):
+            if entry["path"] == qpath or not self._matches_disk(entry):
                 continue
             results.append({
                 "photo_id": entry["id"],
@@ -480,7 +667,7 @@ def read_index_status(cache_dir=None, photos_dir=None):
     index_file = d / "index.faiss"
     meta_file = d / "metadata.json"
     photos = Path(photos_dir) if photos_dir else (
-        Path(__file__).resolve().parents[2] / "photos")
+        _ROOT / "photos")
     status = {
         "state": "missing", "exists": False, "indexed": 0, "photos_total": 0,
         "model_name": "", "pretrained": "", "dimension": 0,

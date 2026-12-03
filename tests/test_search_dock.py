@@ -193,13 +193,12 @@ class DockTests(unittest.TestCase):
         self.assertFalse(bn._anim_timer.isActive())
         S.set("nav.aurora", True)
 
-    def test_dock_ten_entries(self):
-        self.assertEqual(self.win.bottom_nav._n, 10)
+    def test_dock_twelve_entries(self):
+        self.assertEqual(self.win.bottom_nav._n, 12)
         keys = [k for k, _ in self.win.bottom_nav._entries]
         self.assertEqual(keys[0], "overview")
         self.assertIn("duplicates", keys)
-        # 顺序 = content_stack：设置(8) / 重复照片(9)
-        self.assertEqual(keys[8:], ["settings", "duplicates"])
+        self.assertEqual(keys[8:], ["settings", "duplicates", "moments", "search"])
 
 
 if __name__ == "__main__":

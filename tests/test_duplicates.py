@@ -265,7 +265,7 @@ class MainWindowIntegrationTests(unittest.TestCase):
         self.win.close()
 
     def test_duplicates_page_in_stack(self):
-        self.assertEqual(self.win.content_stack.count(), 10)
+        self.assertEqual(self.win.content_stack.count(), 12)
         # 2026-09-25 起：构造主窗口不扫描，首次进入该页才扫描
         self.assertFalse(self.win.duplicates_page._scanned,
                          "启动不应做全库 MD5/指纹扫描")

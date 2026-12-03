@@ -39,6 +39,7 @@ output/
 *.db
 identity_db.sqlite*
 person_db.sqlite*
+moments.sqlite*
 
 # --- Cache ---
 cache/
@@ -80,3 +81,8 @@ identity_db_decisions.json
 
 # Visual similarity index / decisions (route 2)
 visual_similarity.json
+
+# --- Build artifacts / release archives (GitHub rejects files > 100 MB) ---
+release/
+*.7z
+*.7z.*

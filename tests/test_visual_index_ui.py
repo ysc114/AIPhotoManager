@@ -178,6 +178,17 @@ class SettingsIndexStatusTests(unittest.TestCase):
             self.page._update_visual_index()
         self.assertFalse(clear.called, "取消确认后不得删除索引缓存")
 
+    def test_rebuild_while_smart_search_uses_index_keeps_cache(self):
+        self.page.win = mock.Mock()
+        self.page.win.smart_search_page.uses_index.return_value = True
+        self.page._set_index_btn_rebuild(True)
+        with mock.patch("core.visual_search.clear_index_files") as clear, \
+                mock.patch.object(QMessageBox, "question") as confirm:
+            self.page._update_visual_index()
+        clear.assert_not_called()
+        confirm.assert_not_called()
+        self.assertIn("智能搜索", self.page._index_hint.text())
+
 
 if __name__ == "__main__":
     unittest.main()

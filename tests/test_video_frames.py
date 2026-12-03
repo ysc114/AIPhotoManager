@@ -5,12 +5,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
 from core.video_frames import (
-    VideoFrameError, extract_video_frames, video_source_for_frame,
+    VideoFrameError, _job_key, extract_video_frames, video_source_for_frame,
 )
 
 
@@ -55,6 +56,58 @@ class VideoFrameTests(unittest.TestCase):
         source = self.make_video(count=4)
         result = self.extract(source, interval=5)
         self.assertEqual(len(result["frames"]), 1)
+
+    def test_uses_decoded_timestamps_with_gaps_and_falls_back_if_unavailable(self):
+        timestamps = iter([0, 70, 850, 900, 930, float("nan"), 1400])
+
+        class Capture:
+            def isOpened(self):
+                return True
+
+            def read(self):
+                self.timestamp = next(timestamps, None)
+                return self.timestamp is not None, np.zeros((8, 8, 3), np.uint8)
+
+            def get(self, prop):
+                return {cv2.CAP_PROP_POS_MSEC: getattr(self, "timestamp", 0),
+                        cv2.CAP_PROP_FPS: 10, cv2.CAP_PROP_FRAME_COUNT: 7}[prop]
+
+            def release(self):
+                pass
+
+        source = self.root / "variable.avi"
+        source.write_bytes(b"mock source")
+        with patch("cv2.VideoCapture", return_value=Capture()):
+            result = self.extract(source, interval=0.25)
+        times = [video_source_for_frame(p, self.manifest)["time_ms"] for p in result["frames"]]
+        self.assertEqual(times, [0, 850, 930 + 100, 1400])
+
+    def test_legacy_job_and_alternate_output_directory(self):
+        source = self.make_video()
+        self.photos.mkdir()
+        stat = source.stat()
+        metadata = dict(source=str(source), size=stat.st_size, mtime_ns=stat.st_mtime_ns,
+                        interval=1.0)
+        key = _job_key(metadata)
+        prior = self.photos / f"video_{key}_000000000000.jpg"
+        prior.write_bytes(b"existing image sentinel")
+        self.manifest.parent.mkdir()
+        self.manifest.write_text(json.dumps({"version": 1, "jobs": {
+            key: dict(metadata, frames=[str(prior)], times_ms=[0],
+                      complete=False, output_dir=str(self.photos))
+        }}), encoding="utf-8")
+
+        resumed = self.extract(source)
+        self.assertEqual(resumed["frames"][0], str(prior))
+        self.assertEqual(resumed["reused"], 1)
+        self.assertEqual(prior.read_bytes(), b"existing image sentinel")
+
+        elsewhere = self.root / "other frames"
+        separate = extract_video_frames(source, 1, elsewhere, self.manifest)
+        self.assertTrue(all(Path(p).parent == elsewhere for p in separate["frames"]))
+        self.assertEqual(separate["new"], 3)
+        self.assertTrue(self.extract(source)["skipped"])
+        self.assertTrue(extract_video_frames(source, 1, elsewhere, self.manifest)["skipped"])
 
     def test_repeated_video_skips_and_missing_frame_is_rebuilt(self):
         source = self.make_video()

@@ -62,6 +62,8 @@ from ui.media_tasks import _MediaTasksMixin
 from ui.analysis_workers import SingleImageAnalysisWorker
 
 from ui.duplicates_page import DuplicatesPage
+from ui.moments_page import MomentsPage
+from ui.smart_search_page import SmartSearchPage
 
 from config.labels import LABEL_MAP
 
@@ -104,6 +106,8 @@ class MainWindow(_MediaTasksMixin, _RoleCenterMixinMixin, _OverviewMixinMixin,
         "⚠️  待处理",
         "⚙️  设置",
         "♻️  重复照片",
+        "📖  时刻与回忆",
+        "🔎  智能搜索",
     ]
 
     def __init__(self):
@@ -290,6 +294,16 @@ class MainWindow(_MediaTasksMixin, _RoleCenterMixinMixin, _OverviewMixinMixin,
         self.duplicates_page = DuplicatesPage(auto_scan=False)
         self.content_stack.addWidget(self.duplicates_page)
         self.duplicates_page.data_changed.connect(self._on_duplicates_changed)
+
+        # 页 10：时刻与回忆（独立数据库，只关联照片路径）
+        self.moments_page = MomentsPage()
+        self.moments_page.open_photo_requested.connect(self._open_photo_by_path)
+        self.content_stack.addWidget(self.moments_page)
+
+        self.smart_search_page = SmartSearchPage()
+        self.smart_search_page.open_photo_requested.connect(self._open_photo_by_path)
+        self.smart_search_page.extract_video_requested.connect(self.extract_video_frames)
+        self.content_stack.addWidget(self.smart_search_page)
 
         # ── 全局搜索条（顶部 Liquid Glass 胶囊）+ Spotlight 搜索面板 + 内容区 ──
         self.search_bar = GlassSearchBar()
@@ -1664,6 +1678,27 @@ class MainWindow(_MediaTasksMixin, _RoleCenterMixinMixin, _OverviewMixinMixin,
         if fav_items:
             sections.append({"title": "⭐ 收藏", "items": fav_items})
 
+        # 📖 时刻与回忆（匹配标题、心情、地点、正文和照片名）
+        moment_items = []
+        try:
+            from core.moments import MomentStore
+            for moment in MomentStore().list(query=q, limit=5):
+                date = (moment.get("event_start") or moment.get("created_at") or "")[:10]
+                mood = moment.get("mood") or "心情未记录"
+                place = f" · {moment['location']}" if moment.get("location") else ""
+                moment_items.append({
+                    "icon": "📖", "title": moment["title"],
+                    "subtitle": (
+                        f"{date} · {mood}{place} · "
+                        f"{moment.get('asset_count', 0)} 张"),
+                    "badge": "回忆",
+                    "payload": {"kind": "moment", "id": moment["id"]},
+                })
+        except Exception as e:
+            print(f"[全局搜索] 回忆读取失败（忽略）: {e}")
+        if moment_items:
+            sections.append({"title": "📖 时刻与回忆", "items": moment_items})
+
         # 🧠 语义搜索（CLIP 文本 embedding → FAISS；第 2 层第二阶段）
         semantic_items = []
         try:
@@ -1840,6 +1875,19 @@ class MainWindow(_MediaTasksMixin, _RoleCenterMixinMixin, _OverviewMixinMixin,
                     all_stopped = False
             except Exception:
                 all_stopped = False
+
+        # 时刻页自动整理线程：真正退出后才允许关闭窗口。
+        page = getattr(self, "moments_page", None)
+        shutdown = getattr(page, "shutdown_worker", None)
+        if callable(shutdown):
+            try:
+                if shutdown(timeout_ms) is False:
+                    all_stopped = False
+            except Exception:
+                all_stopped = False
+        smart_search = getattr(self, "smart_search_page", None)
+        if smart_search is not None and not smart_search.shutdown_workers():
+            all_stopped = False
         if all_stopped:
             self._ui_ready = False
         else:
@@ -1980,8 +2028,10 @@ class MainWindow(_MediaTasksMixin, _RoleCenterMixinMixin, _OverviewMixinMixin,
         print(f"[语义搜索] 失败：{err_text}")
         if "索引加载失败" in err_text:
             # 只清理可重建的视觉搜索缓存，不触碰照片、数据库或角色数据。
-            self._reset_semantic_index_cache()
-            self._start_semantic_build()
+            smart_search = getattr(self, "smart_search_page", None)
+            if smart_search is None or not smart_search.uses_index():
+                self._reset_semantic_index_cache()
+                self._start_semantic_build()
         self._on_global_search_query(
             pending[1], _sem_result=(token, []), _sem_error=err_text)
 
@@ -2055,6 +2105,11 @@ class MainWindow(_MediaTasksMixin, _RoleCenterMixinMixin, _OverviewMixinMixin,
             self._gs_recents = self._gs_recents[:8]
         if kind == "character" and payload.get("group"):
             self._open_group_from_search(payload["group"])
+        elif kind == "moment" and payload.get("id"):
+            page = getattr(self, "moments_page", None)
+            if page is not None:
+                self._switch_page(self.content_stack.indexOf(page))
+                page.select_moment(payload["id"])
         elif payload.get("path"):
             self._open_photo_by_path(payload["path"])
 

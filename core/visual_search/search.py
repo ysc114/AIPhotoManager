@@ -12,13 +12,25 @@ import os
 from pathlib import Path
 
 from core.visual_search.embedding import get_encoder, reset_encoder
-from core.visual_search.index import get_index, reset_index
+from core.visual_search.index import _ROOT, check_cancelled, get_index, reset_index
 
 _PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
 
 def default_photos_dir():
-    return str(Path(__file__).resolve().parents[2] / "photos")
+    return str(_ROOT / "photos")
+
+
+def library_photos(photos_dir=None, cancelled=None):
+    """The same flat photo library used by the production index builders."""
+    root = Path(photos_dir or default_photos_dir())
+    files = []
+    with os.scandir(root) as scan:
+        for item in scan:
+            check_cancelled(cancelled)
+            if Path(item.name).suffix.lower() in _PHOTO_EXTS and item.is_file():
+                files.append(item.path)
+    return sorted(files)
 
 
 def add_images(image_paths, progress_cb=None, cache_dir=None, encoder=None):

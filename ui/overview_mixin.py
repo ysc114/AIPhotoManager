@@ -404,6 +404,11 @@ class _OverviewMixinMixin:
                 else:
                     dup.ensure_scanned()
 
+            # 时刻页：进入时刷新本地时间线，不触碰身份识别或照片文件。
+            moments = getattr(self, "moments_page", None)
+            if moments is not None and idx_of(moments) == row:
+                moments.refresh()
+
 
     def _fade_in_page(self):
         """页面切换轻微淡入（时长受动画速度参数控制，动画关闭时跳过）。"""

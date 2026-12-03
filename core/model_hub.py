@@ -20,7 +20,9 @@ GPU 模型统一管理器（Stage 4B / ModelHub）。
 不改变任何模型的名称、权重与推理逻辑。
 """
 
+import sys
 import threading
+from pathlib import Path
 
 # YOLO-World 检测类别（与 Stage 4B 之前两处 set_classes 完全一致，勿改）
 _YOLO_CLASSES = [
@@ -108,7 +110,13 @@ class ModelHub:
             providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
         else:
             providers = ["CPUExecutionProvider"]
-        app = insightface.app.FaceAnalysis(name="buffalo_l", providers=providers)
+        kwargs = {"name": "buffalo_l", "providers": providers}
+        if getattr(sys, "frozen", False):
+            bundled_root = (Path(sys.executable).resolve().parent
+                            / "models" / "insightface")
+            if bundled_root.is_dir():
+                kwargs["root"] = str(bundled_root)
+        app = insightface.app.FaceAnalysis(**kwargs)
         app.prepare(ctx_id=0, det_size=(640, 640))
         return app
 

@@ -37,8 +37,13 @@ AI 照片管理系统：本地 + NAS 照片管理，AI 自动分类、兽装/人
 - **疑似重复照片**（路线图 ②）：视觉相似检测（dHash + 直方图 + 灰度相关性，区别于 MD5 的"内容完全一致"）——连拍/构图相似/轻微糊/曝光不同；AI 只推荐，人工「保留此张/忽略该组」，绝不自动删除（待清理仅标记，落盘 JSON 缓存复用）；**防误删不变量**：任何被「保留」的照片永不进待清理列表，保留照片已不在磁盘时该组建议作废，删除入口再过一层「保留」过滤
 - **相似照片搜索**（路线图 ③）：选一张照片 → 复用视觉指纹返回库内最相似的 N 张（同场景/同角色/连拍），纯只读
 - **收藏**：照片页「⭐ 收藏当前」按**当前预览照片**收藏/取消（普通浏览与角色墙/收藏跳转都可用），按钮文案跟随状态（已收藏 → 「★ 已收藏（点击取消）」）；收藏页网格支持点击预览完整原图与右键取消；只写 `favorite_image` 表，不触碰角色/detection/embedding
-- **全局搜索面板**（路线图 ④ 第一阶段）：Spotlight 风格悬浮搜索（Ctrl+K / Ctrl+Shift+F），分区结果（最近搜索/角色/照片/收藏，标签/文件预留）；**筛选与顶部搜索条统一**：类型（全部/兽装/人物，作用于角色）与「⭐ 只看收藏」（作用于照片/语义，开启时照片并入收藏分区避免重复展示）；组件化 `ui/components/global_search.py`，只发信号，数据与跳转由 MainWindow 决定
+- **时刻与回忆**：把同一次经历的多张现场照片与标题、时间、地点、真实心情（含 0～10 强度）、现场氛围和文字记录关联起来；可按 EXIF/文件名/文件时间在后台提出分组建议，支持取消。详情会在后台复用现有角色归属和 AI 分类（只读、不重新推理）。数据独立保存在 `moments.sqlite`，删除回忆只删除记录，原始照片不移动、不改写。
+- **全局搜索面板**（路线图 ④ 第一阶段）：Spotlight 风格悬浮搜索（Ctrl+K / Ctrl+Shift+F），分区结果（最近搜索/角色/照片/收藏/时刻与回忆，标签/文件预留）；回忆可按标题、心情、地点、正文和照片名搜索；**筛选与顶部搜索条统一**：类型（全部/兽装/人物，作用于角色）与「⭐ 只看收藏」（作用于照片/语义，开启时照片并入收藏分区避免重复展示）；组件化 `ui/components/global_search.py`，只发信号，数据与跳转由 MainWindow 决定
 - **以图搜图**（智能搜索第 2 层 · 第一阶段）：独立 OpenCLIP 视觉 Embedding + FAISS 索引（`core/visual_search/`，`cache/visual_search/`）；GPU/CPU 自适应、L2 归一化、增量建索引（已索引复用 / MD5 去重）、模型版本校验（换模型不混用）；索引读写走内存序列化（**中文路径安全**：faiss 自带路径式 I/O 在含中文目录下会失败）、**分批落盘（中断可续建）**；照片页「🔎 查找相似照片」
+- **智能搜索**：通过导航进入「以图找图」，选择参考照片后，按视觉相似度降序浏览，并可叠加角色、拍摄日期及收藏状态。另一个标签页可发现相同文件、疑似连拍、近似副本和视觉相似组，勾选要确认的组员、忽略整组或恢复待审阅。后台任务可取消。审阅记录保存在本机 `similarity_review.sqlite`，照片和角色归属保持原样。
+- **组内选片**：在「智能搜索 → 连拍与相似组」选择分组后点击「推荐保留」，可比较清晰度、曝光、高光溢出及分辨率。推荐只作提示，候选照片的勾选状态由用户控制。
+- **视频内容搜索**：在「智能搜索 → 视频内容」可以直接选择视频抽帧，或者输入画面描述搜索已经抽出的帧。双击结果跳到原视频对应时间，也可打开抽帧照片。抽帧对话框可勾选「场景明显变化时额外取帧」，捕捉固定间隔之间的镜头变化。较长间隔仍可能漏掉同一镜头内的短暂动作。新任务优先使用解码器时间戳，旧任务保留此前记录的时间。
+- **离线搜图评测**：开发者可运行 `python -m tools.evaluate_visual_search 标注.json --k 5`。JSON 包括 `images` 照片路径列表，以及 `queries` 中每条的 `query` 和 `relevant`。脚本对比原句与扩展查询的 Recall@K、nDCG@K，支持已缓存的 OpenCLIP 和通过 `--gemma-dir` 指定本地 EmbeddingGemma 2 权重（需要在评测环境中提供 Sentence Transformers）。
 - **自然语言搜索**（第 2 层 · 第二阶段）：同一 CLIP 空间文本 embedding（`encode_text`）→ `search_by_text`；Spotlight 全局搜索面板新增 **🧠 语义（CLIP）** 分区（索引为空时后台自动构建并在完成后自动刷新结果）；**首次加载模型后台预热**（不阻塞界面，完成后自动刷新结果），权重**离线优先**（`HF_HUB_OFFLINE`，避免网络受限时重试 15s+；需要联网下载新模型设 `VISUAL_SEARCH_ALLOW_DOWNLOAD=1`）；**中文关键词映射**（`core/visual_search/query.py`）：中文查询偏弱（实测「兽装」最高 0.220，英文 "a photo of fursuit" 0.318），
   检索时把中文关键词扩展成英文提示词，与原文一起编码、逐照片取最大相似度（**只升不降**；「风景/食物/夜晚」等英文反而更弱时保持原结果）；
   同一查询的文本向量带缓存（面板重渲染 / 扩展变体不重复编码）；只看收藏时先多取候选再筛（避免被收藏外结果占满）
@@ -80,7 +85,7 @@ IdentityCluster ─────────► ① DBSCAN 聚类（首次/全量
 IdentityManager ─────────► get_groups / merge_groups / analyze_new_photos
    │
    ▼
-MainWindow (PySide6) ────► 总览 / 照片 / 兽装 / 人物 / 角色 / 收藏 / 待处理 / 设置
+MainWindow (PySide6) ────► 总览 / 照片 / 兽装 / 人物 / 角色 / 收藏 / 回忆 / 待处理 / 设置
 ```
 
 关键设计：
@@ -110,6 +115,7 @@ AIPhotoManager/
 │   ├── storage/                # 存储抽象（local / smb_backend / index）
 │   ├── duplicates.py           # MD5 完全重复：大小预筛扫描 + 安全删除
 │   ├── visual_duplicates.py    # 视觉相似指纹 + 人工判定 sidecar
+│   ├── moments.py              # 时刻/心情记录与时间分组建议（独立 SQLite）
 │   ├── thumbnail_cache.py      # 256/512 磁盘缩略图（2 线程 + 退出兜底）
 │   ├── search_index.py         # 角色/照片关键字索引（筛选语义单一来源）
 │   ├── health_check.py         # 12 项只读数据/环境体检
@@ -124,6 +130,7 @@ AIPhotoManager/
 │   ├── favorites_mixin.py      # 收藏页
 │   ├── settings_center.py      # 设置中心（含数据体检/一键修复）
 │   ├── duplicates_page.py      # 重复照片页（懒扫描）
+│   ├── moments_page.py         # 时刻时间线、编辑、筛选与自动整理
 │   ├── naming_walkthrough.py   # 「🏷 整理命名」逐个命名对话框
 │   ├── bottom_nav.py / search_bar.py / aurora_card.py
 │   ├── components/             # Liquid Glass 组件 + Spotlight 搜索面板
@@ -299,7 +306,7 @@ QT_QPA_PLATFORM=offscreen C:/Program Files/Python310/python.exe -m unittest disc
 | 重复与相似 | `test_duplicates.py`、`test_visual_duplicates.py`、`test_visual_duplicates_ui.py` | MD5 分组 / 安全删除 / 大小预筛、视觉指纹与决策持久化、页面冒烟（只标记不删除）|
 | 检索与索引 | `test_visual_search.py`、`test_visual_index_ui.py`、`test_global_search.py`、`test_global_search_filters.py`、`test_search_dock.py`、`test_search_filters.py` | CLIP/FAISS（含模型，约 52s：中文路径持久化 / 中断续建 / 临时文件清理 / 旧格式升级）、索引自动增量与重建、Spotlight 与筛选、顶部搜索条与 Dock |
 | 角色与照片 UI | `test_character_page.py`、`test_character_center.py`、`test_detection_aware_ui.py`、`test_photo_wall_dedup.py`、`test_photo_list_restore.py`、`test_naming_walkthrough.py` | 角色页与详情墙（完整原图 + 合照角标 + 跳转）、筛选排序、去重、列表快照与「返回全部」、整理命名 |
-| 界面与视觉 | `test_components.py`、`test_liquid_glass.py`、`test_aurora_config.py`、`test_bottom_nav.py`、`test_phase3_ui.py`、`test_favorites.py` | 组件库、Liquid Glass、极光配置、10 项底部 Dock、收藏与设置页 |
+| 界面与视觉 | `test_components.py`、`test_liquid_glass.py`、`test_aurora_config.py`、`test_bottom_nav.py`、`test_phase3_ui.py`、`test_favorites.py`、`test_moments.py` | 组件库、Liquid Glass、极光配置、11 项底部 Dock、收藏、回忆与设置页 |
 | 性能与运维 | `test_performance.py`、`test_thumbnail_cache.py`、`test_thumb_primitive.py`、`test_health_check.py`、`test_cache_prune.py`、`test_cache_durability.py`、`test_overview_stats.py`、`test_qt_threads.py`、`test_settings_manager.py` | 6 条性能护栏、缩略图缓存与取图原语、12 项数据体检、失效缓存清理、**缓存/反馈原子写与损坏文件留存**、总览统计口径、QThread 回收（含关窗等待主窗口与子页面线程）、设置持久化 |
 | 其它 | `test_analyze_paths.py`、`test_scan_new_photos.py`、`test_ai_classifier_cache.py`、`test_photo_quality.py`、`test_legacy_visibility.py` | 分析路径与扫描、缓存命中语义、画质评分、旧数据可见性（连生产库，慎跑）|
 

@@ -23,10 +23,11 @@ class _VideoFramesWorker(QThread):
     done = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, sources, interval, parent=None):
+    def __init__(self, sources, interval, parent=None, *, scene_changes=False):
         super().__init__(parent)
         self.sources = list(sources)
         self.interval = interval
+        self.scene_changes = scene_changes
 
     def run(self):
         from core.video_frames import extract_video_frames
@@ -46,10 +47,12 @@ class _VideoFramesWorker(QThread):
                         percent, f"{Path(path).name} · {done}/{total or '?'} 帧 · 已抽取 {saved} 张")
 
                 try:
+                    sampling = {"scene_changes": True} if self.scene_changes else {}
                     item = extract_video_frames(
                         source, self.interval, _PHOTOS, _VIDEO_MANIFEST,
                         progress=on_progress,
                         cancelled=self.isInterruptionRequested,
+                        **sampling,
                     )
                     result["frames"].extend(item["frames"])
                     result["new"] += item["new"]
@@ -247,6 +250,8 @@ class _MediaTasksMixin:
         interval.setValue(2.0)
         interval.setSuffix(" 秒")
         form.addRow("抽帧间隔", interval)
+        scene_changes = QCheckBox("场景明显变化时额外取帧", settings)
+        form.addRow(scene_changes)
         auto_analyze = QCheckBox("抽帧后分析待处理照片", settings)
         auto_analyze.setChecked(False)
         form.addRow(auto_analyze)
@@ -261,9 +266,10 @@ class _MediaTasksMixin:
         form.addRow(buttons)
         if settings.exec() != QDialog.Accepted:
             return
-        self._start_video_frames(files, interval.value(), auto_analyze.isChecked())
+        self._start_video_frames(files, interval.value(), auto_analyze.isChecked(),
+                                 scene_changes=scene_changes.isChecked())
 
-    def _start_video_frames(self, sources, interval, auto_analyze=False):
+    def _start_video_frames(self, sources, interval, auto_analyze=False, *, scene_changes=False):
         worker = getattr(self, "_video_worker", None)
         if worker is not None and worker.isRunning():
             return False
@@ -273,7 +279,7 @@ class _MediaTasksMixin:
         dialog.setAutoClose(False)
         dialog.setMinimumDuration(0)
         dialog.setValue(0)
-        worker = _VideoFramesWorker(sources, interval)
+        worker = _VideoFramesWorker(sources, interval, scene_changes=scene_changes)
         dialog.canceled.connect(worker.requestInterruption)
         worker.progress_updated.connect(self._on_video_progress)
         worker.done.connect(self._on_video_done)

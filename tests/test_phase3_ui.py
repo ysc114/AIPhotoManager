@@ -69,11 +69,21 @@ class Phase3UiTests(unittest.TestCase):
             self.window.content_stack.currentWidget(),
             self.window.duplicates_page,
         )
-        # 导航项数量与顺序（10 项 = 内容栈页数）
+        # 页 10：时刻与回忆（追加在末尾，不改变原页面索引）
+        self.window._switch_page(10)
+        self.assertIs(
+            self.window.content_stack.currentWidget(),
+            self.window.moments_page,
+        )
+        self.window._switch_page(11)
+        self.assertIs(self.window.content_stack.currentWidget(), self.window.smart_search_page)
+        # 导航项数量与顺序（12 项 = 内容栈页数）
         items = [self.window.nav_list.item(i).text() for i in range(self.window.nav_list.count())]
-        self.assertEqual(len(items), 10)
+        self.assertEqual(len(items), 12)
         self.assertIn("AI精选", items[1])
         self.assertIn("重复照片", items[9])
+        self.assertIn("时刻与回忆", items[10])
+        self.assertIn("智能搜索", items[11])
 
     def test_switch_page_dismisses_search_bar_results(self):
         self.window.show()

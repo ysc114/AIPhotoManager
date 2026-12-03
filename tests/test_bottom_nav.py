@@ -54,12 +54,13 @@ class BottomNavTests(unittest.TestCase):
     # 1. 导航项与初始胶囊
     def test_entries_and_capsule(self):
         nav = self._nav()
-        self.assertEqual(nav._n, 10)
+        self.assertEqual(nav._n, 12)
         keys = [k for k, _ in nav._entries]
         self.assertEqual(keys[0], "overview")
         self.assertIn("ai_pick", keys)
         self.assertIn("duplicates", keys)
         self.assertIn("settings", keys)
+        self.assertIn("moments", keys)
         r = nav._capsule_rect(0)
         self.assertAlmostEqual(nav._capsule[0], r.x(), delta=0.5)
 
@@ -67,8 +68,7 @@ class BottomNavTests(unittest.TestCase):
     def test_entries_order_matches_content_stack(self):
         nav = self._nav()
         keys = [k for k, _ in nav._entries]
-        self.assertEqual(keys[8:], ["settings", "duplicates"],
-                         "底部导航末尾顺序必须与内容栈一致：设置(8)、重复照片(9)")
+        self.assertEqual(keys[8:], ["settings", "duplicates", "moments", "search"])
 
     # 1c. 每个导航入口都有对应自绘图形（无空图标）
     def test_all_entries_have_icons(self):
@@ -121,7 +121,7 @@ class BottomNavTests(unittest.TestCase):
     # 5. 响应式：窄宽度自动隐藏文字
     def test_responsive_text(self):
         nav = BottomGlassNav()
-        nav.setFixedSize(400, 70)   # 9 项 → 每项 44 < 78 → 隐藏文字
+        nav.setFixedSize(400, 70)   # 12 项 → 每项宽度不足 → 隐藏文字
         nav.show()
         settle(self.app, 3)
         self.assertFalse(nav._show_text())
@@ -148,7 +148,7 @@ class BottomNavTests(unittest.TestCase):
         nav = self._nav()
         got = []
         nav.page_changed.connect(lambda i: got.append(i))
-        QTest.mouseClick(nav, Qt.LeftButton, pos=QPoint(int(nav.width() / 10 * 4.5), 35))
+        QTest.mouseClick(nav, Qt.LeftButton, pos=QPoint(int(nav.width() / nav._n * 4.5), 35))
         self.assertEqual(got, [4])
 
 

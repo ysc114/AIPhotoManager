@@ -26,7 +26,7 @@ from config.settings_manager import settings as S
 from ui.components.icons import draw_icon
 
 # 导航项： (key, 名称)（与 content_stack 页面索引一一对应）
-# 注意顺序 = 内容栈顺序：…收藏(6) 待处理(7) 设置(8) 重复照片(9)
+# 注意顺序 = 内容栈顺序：…设置(8) 重复照片(9) 时刻(10) 智能搜索(11)
 DEFAULT_ENTRIES = [
     ("overview", "总览"),
     ("ai_pick", "AI精选"),
@@ -38,6 +38,8 @@ DEFAULT_ENTRIES = [
     ("pending", "待处理"),
     ("settings", "设置"),
     ("duplicates", "重复照片"),
+    ("moments", "回忆"),
+    ("search", "智能搜索"),
 ]
 
 # 液态效果档位 → 拉伸峰值(px) × 强度
@@ -147,7 +149,8 @@ class BottomGlassNav(QWidget):
         return self._n * iw + 2 * OUTER_PAD
 
     def _item_w(self):
-        return ITEM_TEXT_W if self._show_text() else ITEM_ICON_W
+        preferred = ITEM_TEXT_W if self._show_text() else ITEM_ICON_W
+        return min(preferred, (self.width() - 2 * OUTER_PAD) / self._n) if self.width() > 2 * OUTER_PAD else preferred
 
     def _on_nav_cfg(self, key, value):
         if key in ("nav.animation", "nav.animation_strength", "nav.liquid_effect"):

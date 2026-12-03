@@ -967,12 +967,19 @@ class SettingsCenterPage(QWidget):
             self._index_hint.setText("主窗口未就绪，无法更新索引。")
             return
         if self._index_needs_rebuild():
+            smart_search = getattr(win, "smart_search_page", None)
+            if smart_search is not None and smart_search.uses_index():
+                self._index_hint.setText("智能搜索正在使用视觉索引，请等任务结束后再重建。")
+                return
             ret = QMessageBox.question(
                 self, "重建视觉索引",
                 "将删除并重建搜索索引缓存（cache/visual_search/）。\n"
                 "仅影响搜索缓存，不会影响照片、角色分组与收藏数据。继续？",
             )
             if ret != QMessageBox.Yes:
+                return
+            if smart_search is not None and smart_search.uses_index():
+                self._index_hint.setText("智能搜索正在使用视觉索引，请等任务结束后再重建。")
                 return
             try:
                 from core.visual_search import clear_index_files, reset_index

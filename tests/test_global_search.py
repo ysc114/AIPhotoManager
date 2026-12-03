@@ -345,6 +345,31 @@ class GlobalSearchWindowTests(unittest.TestCase):
                         if i.get("badge") == "照片"]
         self.assertTrue(any(i["title"] == names[0] for i in photos_found))
 
+    def test_moment_search_and_dispatch(self):
+        """回忆元数据进入全局搜索，并能跳转到对应时刻。"""
+        fake_store = mock.Mock()
+        fake_store.list.return_value = [{
+            "id": "moment-1", "title": "兽展第二天", "mood": "兴奋",
+            "location": "上海", "event_start": "2026-10-14T13:20:00",
+            "created_at": "", "asset_count": 28,
+        }]
+        with mock.patch("core.moments.MomentStore", return_value=fake_store), \
+                mock.patch("core.visual_search.read_index_status",
+                           return_value={"state": "missing", "indexed": 0,
+                                         "stale": 0, "photos_total": 0}):
+            self.win._on_global_search_query("兽展")
+        memories = [item for item in self.win._global_search._items
+                    if item.get("badge") == "回忆"]
+        self.assertEqual(len(memories), 1)
+        self.assertEqual(memories[0]["payload"],
+                         {"kind": "moment", "id": "moment-1"})
+        with mock.patch.object(self.win, "_switch_page") as switch, \
+                mock.patch.object(self.win.moments_page, "select_moment") as select:
+            self.win._on_global_result_selected(memories[0])
+        switch.assert_called_once_with(
+            self.win.content_stack.indexOf(self.win.moments_page))
+        select.assert_called_once_with("moment-1")
+
     def test_semantic_worker_cancels_after_running_search(self):
         """生产 worker 在检索返回后应响应运行中的中断请求。"""
         from ui.main_window_v3 import _SemanticQueryWorker

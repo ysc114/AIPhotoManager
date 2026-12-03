@@ -15,6 +15,7 @@
 
 import os
 import threading
+from importlib.metadata import PackageNotFoundError, version
 
 import numpy as np
 
@@ -82,6 +83,14 @@ class ClipImageEncoder:
         self._lock = threading.Lock()
         # 文本向量缓存：同一查询重复编码（面板每次重渲染、中文扩展变体复用）
         self._text_cache = {}
+        self._inference_lock = threading.RLock()
+
+    @property
+    def version(self):
+        try:
+            return version("open-clip-torch")
+        except PackageNotFoundError:
+            return "unknown"
 
     # --------------------------------------------------------
     # 加载
@@ -96,11 +105,21 @@ class ClipImageEncoder:
             self.device = resolve_device(self.requested_device)
             model, _, preprocess = open_clip.create_model_and_transforms(
                 self.model_name, pretrained=self.pretrained)
-            model.to(self.device)
+            dimension = getattr(model.visual, "output_dim", None)
+            if dimension is None:
+                dimension = open_clip.get_model_config(self.model_name)["embed_dim"]
+            try:
+                model.to(self.device)
+            except (RuntimeError, AssertionError):
+                if self.device != "cuda":
+                    raise
+                print("[visual_search] CUDA 初始化失败，改为 CPU")
+                self.device = "cpu"
+                model.to(self.device)
             model.eval()
-            self._model = model
             self._preprocess = preprocess
-            self._dim = int(model.visual.output_dim)
+            self._dim = int(dimension)
+            self._model = model
             print(f"[visual_search] OpenCLIP 加载成功 "
                   f"(model={self.model_name}, device={self.device}, dim={self._dim})")
 
@@ -115,12 +134,11 @@ class ClipImageEncoder:
     def model_info(self):
         """模型版本信息（用于索引一致性校验 / 升级追踪）。"""
         self._ensure_loaded()
-        import open_clip
         return {
             "model_name": self.model_name,
             "pretrained": self.pretrained,
             "embedding_dimension": self._dim,
-            "model_version": getattr(open_clip, "__version__", "unknown"),
+            "model_version": self.version,
             "device": self.device,
         }
 
@@ -131,11 +149,16 @@ class ClipImageEncoder:
     def _load_image(image):
         if isinstance(image, str):
             from PIL import Image
-            return Image.open(image).convert("RGB")
+            with Image.open(image) as source:
+                return source.convert("RGB")
         return image.convert("RGB")
 
     def encode(self, image, normalize=True):
         """单张图片 → L2 归一化 float32 向量（dim,）。失败抛异常。"""
+        with self._inference_lock:
+            return self._encode(image, normalize)
+
+    def _encode(self, image, normalize):
         self._ensure_loaded()
         import torch
         img = self._preprocess(self._load_image(image)).unsqueeze(0).to(self.device)
@@ -165,6 +188,10 @@ class ClipImageEncoder:
 
         texts: str 或 [str]。返回 (n, dim) numpy 或单条 (dim,)。
         """
+        with self._inference_lock:
+            return self._encode_text(texts, normalize)
+
+    def _encode_text(self, texts, normalize):
         self._ensure_loaded()
         import torch
         import open_clip
